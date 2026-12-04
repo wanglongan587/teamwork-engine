@@ -23,7 +23,8 @@ SCHEMA_VERSION = "1.0"
 VALID_INTEGRITY_MODES = ("development", "demo", "benchmark")
 VALID_SEVERITIES = ("blocker", "major", "minor", "nit")
 BLOCKING_SEVERITIES = frozenset(("blocker", "major"))
-VALID_MODELS = ("inherit", "pro", "flash", "flash_lite")
+ANTIGRAVITY_MODELS = ("inherit", "pro", "flash", "flash_lite")
+VALID_BACKENDS = ("auto", "antigravity", "claude", "codex", "agy")
 DEFAULT_ROLE_MODELS: Dict[str, str] = {
     "explorer": "inherit",
     "planner": "inherit",
@@ -541,6 +542,8 @@ def init_run(
         "bootstrap_cmd": bootstrap_info["suggested_bootstrap_cmd"],
         "copy_env_files": [],
         "max_fix_rounds": 3,
+        "default_backend": "auto",
+        "role_backends": {},
         "role_models": dict(DEFAULT_ROLE_MODELS),
         "plan_approved": False,
         "milestones": {},
@@ -650,9 +653,9 @@ def freeze_request(
     merged_models = dict(DEFAULT_ROLE_MODELS)
     if role_models:
         for role, m in role_models.items():
-            if m not in VALID_MODELS:
+            if not isinstance(m, str) or not m.strip():
                 raise EngineError(f"Invalid model '{m}' for role '{role}'.")
-            merged_models[role] = m
+            merged_models[role] = m.strip()
 
     state.update(
         {

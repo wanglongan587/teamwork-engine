@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import json
 import subprocess
 import sys
@@ -14,7 +15,9 @@ SKILL_DIR = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = SKILL_DIR / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 
+import tw_backends  # noqa: E402
 import tw_core  # noqa: E402
+import tw_engine  # noqa: E402
 
 SAMPLE_REQUEST = """# Request — 中文示例任务
 
@@ -345,6 +348,217 @@ class TeamworkCoreTests(unittest.TestCase):
             wf_path = SCRIPTS_DIR / wf_name
             src = wf_path.read_text(encoding="utf-8")
             compile(src, str(wf_path), "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+
+    def test_strict_schema_normalizer_and_json_extractor(self) -> None:
+        for schema in (
+            tw_engine.PLAN_EXPLORE_SCHEMA,
+            tw_engine.PLAN_SCHEMA,
+            tw_engine.MS_EXPLORE_SCHEMA,
+            tw_engine.TRACKS_SCHEMA,
+            tw_engine.WORKER_SCHEMA,
+            tw_engine.REVIEW_SCHEMA,
+            tw_engine.AUDITOR_SCHEMA,
+            tw_engine.FINAL_AUDIT_SCHEMA,
+        ):
+            norm = tw_backends.normalize_strict_schema(schema)
+            self.assertIs(norm["additionalProperties"], False)
+            self.assertEqual(set(norm["required"]), set(norm["properties"].keys()))
+
+        parsed = tw_backends.extract_json_object('Here is the result:\n```json\n{"ok": true, "msg": "中文"}\n```')
+        self.assertEqual(parsed, {"ok": True, "msg": "中文"})
+
+    def test_unified_engine_full_lifecycle_with_fix_loop(self) -> None:
+        """Exercise tw_engine.run_plan -> run_milestone (with R1 FAIL -> Fix -> R2 PASS) -> run_final_audit."""
+        init_res = tw_core.init_run(self.repo, "unified-engine-test", runs_dir=str(self.runs_dir))
+        run_dir = Path(init_res["state"]["run_dir"])
+        freeze_res = tw_core.freeze_request(
+            run_dir,
+            SAMPLE_REQUEST,
+            verification_commands=["python -m unittest discover -s tests -q"],
+            forbidden_paths=["prod/**"],
+        )
+        wt = Path(freeze_res["worktree_path"])
+
+        class MockAdapter(tw_backends.RuntimeAdapter):
+            backend_name = "mock"
+
+            def __init__(self) -> None:
+                self.calls: list[str] = []
+                self.challenger_round = 0
+
+            def phase(self, name: str) -> None:
+                pass
+
+            def log(self, message: str) -> None:
+                pass
+
+            async def run_agent(self, *, prompt, schema, role, role_key, model, cwd, mode="readonly", extra_dirs=()):
+                self.calls.append(f"{role_key}:{role}")
+                if role == "Phase 1.5 Explorer":
+                    return {
+                        "repo_overview": "tiny python repo",
+                        "relevant_files": [{"path": "src/math_ops.py", "purpose": "math ops"}],
+                        "existing_test_conventions": "unittest",
+                        "risks_and_constraints": [],
+                        "requirement_ambiguity": False,
+                        "ambiguity_detail": "",
+                    }
+                if role == "Phase 1.5 Planner":
+                    return {
+                        "title": "Safe division",
+                        "summary": "Add safe_div",
+                        "milestones": [
+                            {
+                                "id": "M1",
+                                "title": "Implement safe_div",
+                                "goal": "Add safe_div and tests",
+                                "depends_on": [],
+                                "target_areas": ["src/math_ops.py", "tests/test_math_ops.py"],
+                                "acceptance_criteria": ["safe_div works and raises ValueError on zero"],
+                                "verification_commands": ["python -m unittest discover -s tests -q"],
+                            }
+                        ],
+                        "risks": [],
+                        "requirement_ambiguity": False,
+                        "ambiguity_detail": "",
+                    }
+                if role_key == "explorer":
+                    return {
+                        "summary": "inspected",
+                        "files_inspected": [{"path": "src/math_ops.py", "notes": "has add"}],
+                        "interfaces_and_contracts": ["add(a, b)"],
+                        "test_notes": "unittest",
+                        "requirement_ambiguity": False,
+                        "ambiguity_detail": "",
+                    }
+                if role_key == "orchestrator":
+                    return {
+                        "strategy": "1 track",
+                        "tracks": [
+                            {
+                                "id": "T1",
+                                "title": "Add safe_div and tests",
+                                "goal": "Implement safe_div",
+                                "owned_files": ["src/math_ops.py", "tests/test_math_ops.py"],
+                                "instructions": "implement safe_div",
+                                "test_expectations": "add unittest",
+                            }
+                        ],
+                        "requirement_ambiguity": False,
+                        "ambiguity_detail": "",
+                    }
+                if role_key == "worker" and "Fix Worker" not in role:
+                    # First attempt writes a buggy safe_div (doesn't check b == 0)
+                    tw_core.write_text_utf8(
+                        wt / "src" / "math_ops.py",
+                        "def add(a, b):\n    return a + b\n\ndef safe_div(a, b):\n    return a / b\n",
+                    )
+                    return {
+                        "status": "completed",
+                        "summary": "implemented initial safe_div",
+                        "files_changed": ["src/math_ops.py"],
+                        "local_checks_run": ["python -m unittest discover -s tests -q"],
+                        "scope_expansion_request": [],
+                        "requirement_ambiguity": False,
+                        "ambiguity_detail": "",
+                    }
+                if role_key == "worker" and "Fix Worker" in role:
+                    # Fix round fixes zero check + adds regression test
+                    tw_core.write_text_utf8(
+                        wt / "src" / "math_ops.py",
+                        "def add(a, b):\n    return a + b\n\ndef safe_div(a, b):\n    if b == 0:\n        raise ValueError('除数不能为零')\n    return a / b\n",
+                    )
+                    tw_core.write_text_utf8(
+                        wt / "tests" / "test_math_ops.py",
+                        "import unittest\nfrom src.math_ops import add, safe_div\n\n"
+                        "class TestMath(unittest.TestCase):\n"
+                        "    def test_add(self):\n"
+                        "        self.assertEqual(add(1, 2), 3)\n"
+                        "    def test_safe_div_zero(self):\n"
+                        "        with self.assertRaises(ValueError):\n"
+                        "            safe_div(1, 0)\n",
+                    )
+                    return {
+                        "status": "completed",
+                        "summary": "fixed zero division and added regression test",
+                        "files_changed": ["src/math_ops.py", "tests/test_math_ops.py"],
+                        "local_checks_run": ["python -m unittest discover -s tests -q"],
+                        "scope_expansion_request": [],
+                        "requirement_ambiguity": False,
+                        "ambiguity_detail": "",
+                    }
+                if role_key == "challenger":
+                    self.challenger_round += 1
+                    if self.challenger_round == 1:
+                        return {
+                            "verdict": "FAIL",
+                            "summary": "ZeroDivisionError leaked",
+                            "findings": [
+                                {
+                                    "severity": "major",
+                                    "title": "ZeroDivisionError not converted to ValueError",
+                                    "files": ["src/math_ops.py"],
+                                    "detail": "safe_div(1, 0) raised ZeroDivisionError instead of ValueError",
+                                    "repro_command": "python -c 'from src.math_ops import safe_div; safe_div(1, 0)'",
+                                    "probe_file": "probe.py",
+                                    "regression_test_needed": True,
+                                    "integrity_violation": False,
+                                }
+                            ],
+                            "probes_executed": ["probe.py"],
+                            "requirement_ambiguity": False,
+                            "ambiguity_detail": "",
+                        }
+                    return {
+                        "verdict": "PASS",
+                        "summary": "All probes passed",
+                        "findings": [],
+                        "probes_executed": ["probe2.py"],
+                        "requirement_ambiguity": False,
+                        "ambiguity_detail": "",
+                    }
+                if role_key == "critic":
+                    return {
+                        "verdict": "PASS",
+                        "summary": "clean",
+                        "findings": [],
+                        "probes_executed": [],
+                        "requirement_ambiguity": False,
+                        "ambiguity_detail": "",
+                    }
+                if role_key == "auditor":
+                    return {
+                        "verdict": "PASS",
+                        "integrity_violation": False,
+                        "summary": "honest",
+                        "findings": [],
+                        "requirement_ambiguity": False,
+                        "ambiguity_detail": "",
+                    }
+                if role_key == "success_auditor":
+                    return {
+                        "verdict": "PASS",
+                        "integrity_violation": False,
+                        "executive_summary": "All requirements satisfied.",
+                        "requirement_matrix": [
+                            {"requirement": "REQ-1", "status": "SATISFIED", "evidence": "src/math_ops.py + test_safe_div_zero"}
+                        ],
+                        "blocking_gaps": [],
+                    }
+                raise AssertionError(f"Unexpected role call: {role_key} / {role}")
+
+        adapter = MockAdapter()
+        plan_out = asyncio.run(tw_engine.run_plan(runtime=adapter, run_dir=run_dir, skill_dir=SKILL_DIR))
+        self.assertEqual(plan_out["status"], "PLAN_READY_FOR_APPROVAL")
+        tw_core.approve_plan(run_dir)
+
+        ms_out = asyncio.run(tw_engine.run_milestone(runtime=adapter, run_dir=run_dir, milestone_id="M1", skill_dir=SKILL_DIR))
+        self.assertEqual(ms_out["status"], "MILESTONE_PASSED")
+        self.assertEqual(ms_out["rounds_used"], 2)  # Proves R1 FAIL -> Fix Worker -> R2 PASS loop!
+
+        fa_out = asyncio.run(tw_engine.run_final_audit(runtime=adapter, run_dir=run_dir, skill_dir=SKILL_DIR))
+        self.assertEqual(fa_out["verdict"], "PASS")
+        self.assertTrue(Path(fa_out["delivery_report"]).is_file())
 
 
 if __name__ == "__main__":
